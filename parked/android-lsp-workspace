@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Write a workspace.json for kotlin-lsp (under ~/.cache/android-lsp) from an Android Gradle project, without running Gradle.
+
+Usage: android-lsp-workspace [project_root]
+Reads settings.gradle, the Gradle jar cache and the output of your last build (R.jar, view
+bindings, BuildConfig, aidl).  Rerun after adding modules or dependencies.  Also writes Eclipse projects for
+jdtls, under java/.  The result is
+good for navigation, not a faithful build model: every module sees every cached library.
+"""
+import glob, json, os, re, shutil, sys, xml.sax.saxutils, zipfile
+
+root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
+gradle = os.path.expanduser(os.environ.get("GRADLE_USER_HOME", "~/.gradle")) + "/caches"
+sdk = os.environ.get("ANDROID_HOME") or os.path.expanduser("~/Android/Sdk")
+# build-time tooling that would only pollute the classpath
+SKIP = re.compile(r"^(com\.android\.tools(?!\.desugar)|com\.android\.(databinding|zipflinger|signflinger|application|library)|"
+                  r"org\.gradle|gradle\.plugin|com\.google\.(devtools|testing)|org\.jetbrains\.(intellij|trove4j)|org\.eclipse|org\.jetbrains\.kotlin:(?!kotlin-(stdlib|test|reflect|parcelize)))")
+
+
+def read(p):
+    try:
+        return open(p, errors="replace").read()
+    except OSError:
+        return ""
+
+
+def vkey(v):
+    return [(1, int(x), "") if x.isdigit() else (0, 0, x) for x in re.split(r"[.\-_+]", v)]
+
+
+settings = re.sub(r"//.*", "", read(root + "/settings.gradle") or read(root + "/settings.gradle.kts"))
+names = sorted(set(re.findall(r"['\"]:([\w\-:]+)['\"]", settings)))
+redirect = dict(re.findall(r"project\(['\"]:([\w\-:]+)['\"]\)\.projectDir\s*=\s*(?:new )?[Ff]ile\((?:settingsDir,\s*|rootDir,\s*)?['\"]([^'\"]+)", settings))
+dirs = {n: os.path.normpath(os.path.join(root, redirect.get(n, n.replace(":", "/")))) for n in names}
+dirs = {n: d for n, d in dirs.items() if os.path.isdir(d)}
+
+# newest cached version of every library: plain jars, and aars via Gradle's extracted classes.jar
+best, sources = {}, {}
+for p in glob.glob(gradle + "/modules-2/files-2.1/*/*/*/*/*"):
+    g, a, v, _, f = p.split("/")[-5:]
+    if SKIP.match(g + ":" + a):
+        continue
+    if f.endswith("-sources.jar"):
+        sources[g, a, v] = p
+    elif f.endswith((".jar", ".aar")) and not re.search(r"-(javadoc|samples)\.jar$", f):
+        if (g, a) not in best or vkey(v) > vkey(best[g, a][0]):
+            best[g, a] = (v, p)
+aar = {}
+for p in glob.glob(gradle + "/*/transforms/*/transformed/*/jars/classes.jar"):
+    aar[p.split("/")[-3]] = p
+roots = []
+for (g, a), (v, p) in sorted(best.items()):
+    if p.endswith(".aar"):
+        p = aar.get(f"{a}-{v}") or aar.get(a)
+    if p:
+        roots.append({"path": p, "type": "CLASSES"})
+        if (g, a, v) in sources:
+            roots.append({"path": sources[g, a, v], "type": "SOURCES"})
+for d in dirs.values():
+    roots += [{"path": j, "type": "CLASSES"} for j in sorted(glob.glob(d + "/libs/*.jar"))]
+
+modules = []
+for n, d in dirs.items():
+    gen = d + "/build/generated"
+    srcs = [{"path": f"{d}/src/{v}/{s}", "type": t, "generated": False}
+            for v, t in (("main", "java-source"), ("debug", "java-source"), ("test", "java-test"), ("androidTest", "java-test"), ("androidTestJvm", "java-test"))
+            for s in ("java", "kotlin")]
+    srcs += [{"path": p, "type": "java-source", "generated": True} for p in
+             glob.glob(gen + "/aidl_source_output_dir/debug/out")
+             + glob.glob(gen + "/data_binding_base_class_source_out/debug/out")
+             + glob.glob(gen + "/source/buildConfig/debug")
+             + glob.glob(gen + "/ksp/debug/java") + glob.glob(gen + "/ksp/debug/kotlin")]
+    srcs = [s for s in srcs if os.path.isdir(s["path"])]
+    rj = (glob.glob(d + "/build/intermediates/compile_r_class_jar/debug/*/R.jar")
+          + glob.glob(d + "/build/intermediates/compile_and_runtime_not_namespaced_r_class_jar/debug/*/R.jar"))
+    roots += [{"path": j, "type": "CLASSES"} for j in rj[:1]]
+    bg = re.sub(r"//.*", "", read(d + "/build.gradle") or read(d + "/build.gradle.kts"))
+    deps = sorted({x for x in re.findall(r"project\(\s*(?:path\s*[:=]\s*)?['\"]:([\w\-:]+)", bg) if x in dirs and x != n})
+    modules.append({
+        "name": n, "type": "JAVA_MODULE",
+        "dependencies": [{"type": "sdk", "name": "android", "kind": "JavaSDK"}, {"type": "moduleSource"}]
+        + [{"type": "module", "name": x, "scope": "compile", "isExported": True} for x in deps]
+        + [{"type": "library", "name": "all", "scope": "compile"}],
+        "contentRoots": [{"path": d, "excludedUrls": [d + "/build/intermediates", d + "/build/tmp", d + "/.cxx"], "sourceRoots": srcs}],
+        "facets": []})
+
+plat = max(glob.glob(sdk + "/platforms/android-*/android.jar"), key=lambda p: vkey(p.split("/")[-2]))
+ws = {"modules": modules,
+      # android.jar must be a library: kotlin-lsp ignored it as SDK roots
+      "libraries": [{"name": "all", "level": "project", "type": "java-imported", "roots": [{"path": plat, "type": "CLASSES"}] + roots}],
+      "sdks": [{"name": "android", "type": "JavaSDK", "version": "17", "additionalData": "", "homePath": os.environ.get("JAVA_HOME", "/usr/lib/jvm/default-java"),
+                "roots": [{"url": "jar://" + plat + "!/", "type": "CLASSES"}]}]}
+# kept outside the project: next to settings.gradle the server would run Gradle instead
+out = os.path.expanduser("~/.cache/android-lsp") + root
+os.makedirs(out, exist_ok=True)
+json.dump(ws, open(out + "/workspace.json", "w"), indent=1)
+
+# Eclipse projects for jdtls: sources are linked folders, all libraries sit in one exported project
+X = xml.sax.saxutils.quoteattr
+
+
+def eclipse(name, links, entries):
+    d = f"{out}/java/{name}"
+    os.makedirs(d, exist_ok=True)
+    linked = "".join(f"<link><name>{n}</name><type>2</type><location>{xml.sax.saxutils.escape(p)}</location></link>" for n, p in links)
+    open(d + "/.project", "w").write(
+        f'<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>{name}</name><buildSpec><buildCommand><name>org.eclipse.jdt.core.javabuilder</name></buildCommand></buildSpec>'
+        f"<natures><nature>org.eclipse.jdt.core.javanature</nature></natures><linkedResources>{linked}</linkedResources></projectDescription>")
+    open(d + "/.classpath", "w").write('<?xml version="1.0" encoding="UTF-8"?><classpath>' + "".join(entries) + '<classpathentry kind="output" path="bin"/></classpath>')
+    os.makedirs(d + "/.settings", exist_ok=True)
+    open(d + "/.settings/org.eclipse.jdt.core.prefs", "w").write("eclipse.preferences.version=1\n" + "".join(
+        f"org.eclipse.jdt.core.compiler.{k}=17\n" for k in ("compliance", "source", "codegen.targetPlatform")))
+
+
+shutil.rmtree(out + "/java", ignore_errors=True)
+LIBS = "android-lsp-libs"
+JRE = '<classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>'
+# jdtls wants a JDK too, and JDT rejects packages that both it and android.jar provide
+slim = out + "/android.jar"
+with zipfile.ZipFile(plat) as zi, zipfile.ZipFile(slim, "w", zipfile.ZIP_DEFLATED) as zo:
+    for i in zi.namelist():
+        if i.endswith(".class") and not re.match(r"java/|javax/(?!microedition)|org/w3c/|org/xml/", i):
+            zo.writestr(i, zi.read(i))
+libs = [slim] + [r["path"] for r in roots if r["type"] == "CLASSES"]
+# compiled Kotlin, so that Java code calling it still resolves
+libs += [k for d in dirs.values() for k in glob.glob(d + "/build/tmp/kotlin-classes/debug")]
+eclipse(LIBS, [], [JRE] + [f'<classpathentry exported="true" kind="lib" path={X(p)}/>' for p in dict.fromkeys(libs)])
+for m in modules:
+    links = [(f"src{i}", r["path"]) for i, r in enumerate(m["contentRoots"][0]["sourceRoots"])]
+    ent = [JRE] + [f'<classpathentry kind="src" path="{n}"/>' for n, _ in links]
+    ent += [f'<classpathentry kind="src" path="/{x}" exported="true" combineaccessrules="false"/>'
+            for x in [d["name"] for d in m["dependencies"] if d["type"] == "module"] + [LIBS]]
+    eclipse(m["name"], links, ent)
+print(f"{out}/workspace.json: {len(modules)} modules, {len(roots)} library roots, {plat}")

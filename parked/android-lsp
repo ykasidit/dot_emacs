@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Start an LSP server on stdio for an Android project, never running Gradle: android-lsp kotlin|java
+
+Points the server at the shadow workspace made by android-lsp-workspace by rewriting the root
+in the client's initialize request; everything else passes through untouched.
+"""
+import ctypes, glob, json, os, signal, subprocess, sys, threading
+
+kind = sys.argv[1]
+home = os.path.expanduser("~")
+here = os.path.dirname(os.path.realpath(__file__))
+server = max(glob.glob(home + "/.local/share/kotlin-lsp/*/bin/intellij-server"))
+
+
+def read_msg(f):
+    n = 0
+    while True:
+        line = f.readline()
+        if not line:
+            sys.exit(0)
+        if not line.strip():
+            return f.read(n)
+        if line.lower().startswith(b"content-length:"):
+            n = int(line.split(b":")[1])
+
+
+init = json.loads(read_msg(sys.stdin.buffer))
+par = init["params"]
+root = (par.get("rootUri") or "file://" + par["rootPath"])[len("file://"):].rstrip("/")
+shadow = home + "/.cache/android-lsp" + root
+if not os.path.exists(shadow + "/workspace.json"):
+    subprocess.run([here + "/android-lsp-workspace", root], stdout=sys.stderr, check=True)
+if kind == "java":
+    shadow += "/java"
+par["rootPath"], par["rootUri"] = shadow, "file://" + shadow
+par["workspaceFolders"] = [{"uri": "file://" + shadow, "name": os.path.basename(root)}]
+
+env = dict(os.environ)
+if kind == "kotlin":
+    env["IJ_JAVA_OPTIONS"] = "-Xmx1536m"
+    cmd = [server, "--stdio", "--system-path=" + home + "/.cache/kotlin-lsp"]
+else:
+    jd = home + "/.local/share/jdtls"
+    # jdtls needs Java 21+; kotlin-lsp bundles a newer one
+    cmd = [glob.glob(os.path.dirname(os.path.dirname(server)) + "/jbr/bin/java")[0],
+           "-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4",
+           "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1536m", "-XX:+UseSerialGC",
+           "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED",
+           "-jar", max(glob.glob(jd + "/plugins/org.eclipse.equinox.launcher_*.jar")),
+           "-configuration", home + "/.cache/jdtls/config", "-data", home + "/.cache/jdtls/data" + root]
+    os.makedirs(home + "/.cache/jdtls", exist_ok=True)
+    if not os.path.isdir(home + "/.cache/jdtls/config"):
+        subprocess.run(["cp", "-r", jd + "/config_linux", home + "/.cache/jdtls/config"], check=True)
+# PDEATHSIG: the JVM dies with this process however it ends (Linux)
+p = subprocess.Popen(cmd, stdin=subprocess.PIPE, env=env,
+                     preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGTERM))
+body = json.dumps(init).encode()
+p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+p.stdin.flush()
+
+
+def pump():
+    fd = sys.stdin.buffer
+    while True:
+        b = fd.read1(65536)
+        if not b:
+            break
+        p.stdin.write(b)
+        p.stdin.flush()
+    p.stdin.close()
+    try:  # editor gone: never leave a JVM behind
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+
+
+threading.Thread(target=pump, daemon=True).start()
+sys.exit(p.wait())

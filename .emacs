@@ -166,8 +166,283 @@
 (lsp-inlay-hints-mode 1)
 
 
-(setq counsel-rg-base-command "rg --no-heading --line-number --color never --no-messages %s || true")
-(define-key global-map (kbd "C-S-f") 'counsel-rg)
+;; rg skips binary (NUL-containing), hidden and .gitignore'd files by default; the
+;; globs drop non-source files that can still look like text to rg.
+(setq counsel-rg-base-command "rg --no-heading --line-number --with-filename --max-columns 240 --color never --no-messages -g '!*.pdf' -g '!*.min.js' -g '!*.map' %s . || true")
+(defun my-counsel-rg-here ()
+  "Run `counsel-rg' under the current buffer's directory, not the git root.
+With a prefix argument, prompt for the directory instead."
+  (interactive)
+  (counsel-rg nil (unless current-prefix-arg default-directory)))
+(define-key global-map (kbd "C-S-f") 'my-counsel-rg-here)
+
+(defvar my-find-file-root nil
+  "Directory opened from *scratch*; overrides the directory Emacs was started in.")
+(defun my-find-file-in-start-dir ()
+  "Incrementally match files in all subdirs of `my-find-file-root'.
+That defaults to the directory Emacs was started in.  From *scratch*, run plain
+`find-file' instead, and use the directory opened as the root from then on.
+Space-separated words match in any order.  Text matching no file creates a new
+one, relative to that directory.  With a prefix argument, run plain `find-file'."
+  (interactive)
+  (cond
+   (current-prefix-arg
+    (let ((current-prefix-arg nil))
+      (call-interactively #'find-file)))
+   ((equal (buffer-name) "*scratch*")
+    (call-interactively #'find-file)
+    ;; a dired buffer's or a file's own directory
+    (unless (equal (buffer-name) "*scratch*")
+      (setq my-find-file-root default-directory)))
+   (t
+    (require 'counsel)
+    (let* ((root (or my-find-file-root command-line-default-directory))
+           (default-directory root)
+           (ivy-case-fold-search-default 'always))
+      (ivy-read (format "Find file in %s: " (abbreviate-file-name root))
+                ;; includes dotfiles; skips .git and .gitignore'd files
+                (process-lines-ignore-status "rg" "--files" "--no-messages"
+                                             "--hidden" "-g" "!.git")
+                :re-builder #'ivy--regex-ignore-order
+                :action (lambda (f) (find-file (expand-file-name f root)))
+                :history 'file-name-history
+                :caller 'my-find-file-in-start-dir)))))
+(define-key global-map (kbd "C-x C-f") 'my-find-file-in-start-dir)
+(define-key global-map (kbd "C-x f") 'find-file) ; plain find-file (was set-fill-column)
+
+;; vterm: open file paths (a/b.kt, a/b.kt:12, a/b.kt:12:3, a/b.kt#L12) with a click,
+;; or with RET in copy mode (C-c C-t)
+(defun my-vterm-path-at-point ()
+  "Return (FILE LINE COL) for an existing file named at point, or nil."
+  (save-excursion
+    (let ((pos (point)) (case-fold-search nil) found)
+      (goto-char (line-beginning-position))
+      (while (and (not found)
+                  (re-search-forward
+                   "\\([[:alnum:]_./~+@%-]+\\)\\(?:\\(?::\\|#L\\)\\([0-9]+\\)\\(?::\\([0-9]+\\)\\)?\\)?"
+                   (line-end-position) t))
+        (when (<= (match-beginning 0) pos (1- (match-end 0)))
+          (let* ((line (match-string 2)) (col (match-string 3))
+                 ;; drop sentence punctuation after the path
+                 (name (replace-regexp-in-string "[.]+\\'" "" (match-string 1)))
+                 (rel (not (file-name-absolute-p name)))
+                 (file (unless (or (string-empty-p name) (file-remote-p default-directory))
+                         (if rel
+                             ;; the terminal's directory, then its parents
+                             (when-let* ((dir (locate-dominating-file default-directory name)))
+                               (expand-file-name name dir))
+                           (expand-file-name name)))))
+            (setq found (if (and file (file-regular-p file))
+                            (list file (and line (string-to-number line))
+                                  (and col (string-to-number col)))
+                          'none)))))
+      (and (consp found) found))))
+
+(defun my-vterm-open-path (path)
+  "Open PATH, a list (FILE LINE COL), in another window."
+  (find-file-other-window (nth 0 path))
+  (when (nth 1 path)
+    (goto-char (point-min))
+    (forward-line (1- (nth 1 path)))
+    (when (nth 2 path) (move-to-column (max 0 (1- (nth 2 path)))))))
+
+(defun my-vterm-return ()
+  "In copy mode, open the file path at point, else leave copy mode as usual."
+  (interactive)
+  (let ((path (and (not (use-region-p)) (my-vterm-path-at-point))))
+    (if path (my-vterm-open-path path)
+      (call-interactively #'vterm-copy-mode-done))))
+
+(defun my-vterm-click (event)
+  "Open the file path clicked on, else do vterm's normal click."
+  (interactive "e")
+  (let* ((start (event-start event)) (pos (posn-point start))
+         (path (and (integer-or-marker-p pos)
+                    (with-current-buffer (window-buffer (posn-window start))
+                      (save-excursion (goto-char pos) (my-vterm-path-at-point))))))
+    (cond (path (select-window (posn-window start)) (my-vterm-open-path path))
+          ((bound-and-true-p vterm-copy-mode) (mouse-set-point event))
+          (t (vterm-mouse-set-point event)))))
+
+(with-eval-after-load 'vterm
+  (define-key vterm-mode-map [mouse-1] #'my-vterm-click)
+  (define-key vterm-copy-mode-map [mouse-1] #'my-vterm-click)
+  (define-key vterm-copy-mode-map (kbd "RET") #'my-vterm-return)
+  (define-key vterm-copy-mode-map [return] #'my-vterm-return))
+
+;; Android Java/Kotlin: kmp-lsp, a native tree-sitter server (no JVM, no Gradle).
+;; The heavier but type-aware jdtls + kotlin-lsp setup is in parked/.
+(defun my-kmp-lsp-maybe ()
+  "Start kmp-lsp in Java/Kotlin files of a Gradle project."
+  (when (and buffer-file-name
+             (or (locate-dominating-file buffer-file-name "settings.gradle")
+                 (locate-dominating-file buffer-file-name "settings.gradle.kts")))
+    ;; it only reports syntax errors, and watching 10k files is slow
+    (setq-local lsp-diagnostics-provider :none
+                lsp-enable-file-watchers nil)
+    (lsp-deferred)))
+(add-hook 'java-mode-hook #'my-kmp-lsp-maybe)
+(add-hook 'kotlin-mode-hook #'my-kmp-lsp-maybe)
+(add-to-list 'lsp-language-id-configuration '(kotlin-mode . "kotlin"))
+(lsp-register-client
+ (make-lsp-client
+  :new-connection (lsp-stdio-connection
+                   (lambda () (or (executable-find "kmp-lsp")
+                                  (expand-file-name "~/.cargo/bin/kmp-lsp"))))
+  :major-modes '(java-mode kotlin-mode)
+  :priority 1
+  ;; kmp-lsp 0.27 waits 500 ms for this reply and panics (exit 101) if it comes later, as
+  ;; it does when Emacs is busy.  It copes with no reply at all, so never send one.
+  :request-handlers (lsp-ht ("window/workDoneProgress/create" (lambda (&rest _) 'delay-response)))
+  :server-id 'kmp-lsp))
+
+;; JVM unit tests: clickable run lines above @Test methods and test classes under src/test,
+;; plus C-c t (test at point, or the whole class when outside one) and C-c T (repeat).
+(defvar my-jvm-test--class-re
+  "^\\(?:public \\|final \\|open \\|internal \\|abstract \\)*class +\\([[:alnum:]_]+\\)")
+(defvar my-jvm-test--method-re
+  "\\(?:\\_<fun +\\(?:`\\([^`\n]+\\)`\\|\\([[:alnum:]_]+\\)\\)\\|\\_<void +\\([[:alnum:]_]+\\)\\) *(")
+(defvar my-jvm-test--init
+  (expand-file-name "bin/jvm-test-log.init.gradle" (file-name-directory (file-truename "~/.emacs")))
+  "Gradle init script that prints test results and output.")
+(defvar my-jvm-test-packages nil
+  "Package prefixes, like \"com.example\", whose stack frames become links.
+Set in ~/.emacs.d/local.el, which is optional and not in this repo.")
+(load "~/.emacs.d/local.el" t t)
+(defvar my-jvm-test--last nil "Last (ROOT COMMAND), for `my-jvm-test-repeat'.")
+
+(defun my-jvm-test--unit-file-p ()
+  (and buffer-file-name (string-match-p "/src/test/.*\\.\\(java\\|kt\\)\\'" buffer-file-name)))
+
+(defun my-jvm-test--tests ()
+  "Return ((POS CLASS METHOD END) ...) for the buffer; METHOD is nil for a class."
+  (save-excursion
+    (let ((case-fold-search nil) class tests)
+      (goto-char (point-min))
+      (while (re-search-forward (concat my-jvm-test--class-re "\\|^[ \t]+@Test\\_>") nil t)
+        (if (match-beginning 1)
+            (progn (setq class (match-string-no-properties 1))
+                   (push (list (line-beginning-position) class nil nil) tests))
+          (let ((pos (line-beginning-position)))
+            (when (and class (re-search-forward my-jvm-test--method-re
+                                                (save-excursion (forward-line 8) (point)) t))
+              (let ((name (or (match-string-no-properties 1) (match-string-no-properties 2)
+                              (match-string-no-properties 3)))
+                    ;; a test ends at its closing brace, when it has a block body
+                    (end (save-excursion
+                           (condition-case nil
+                               (if (search-forward "{" (line-end-position 3) t)
+                                   (progn (backward-char) (forward-sexp) (point))
+                                 (line-end-position))
+                             (error (point))))))
+                (push (list pos class name end) tests))))))
+      ;; a class without any @Test is a helper, not a test class
+      (let ((all (nreverse tests)))
+        (seq-filter (lambda (x) (or (nth 2 x)
+                                    (seq-some (lambda (y) (and (nth 2 y) (equal (nth 1 x) (nth 1 y)))) all)))
+                    all)))))
+
+(defun my-jvm-test--run (class method)
+  "Run CLASS, or only its METHOD, with Gradle."
+  (save-some-buffers (not compilation-ask-about-save)
+                     (lambda () (derived-mode-p 'java-mode 'kotlin-mode)))
+  (let* ((root (file-truename (or (locate-dominating-file buffer-file-name "gradlew")
+                                  (user-error "No gradlew above this file"))))
+         (moddir (file-truename (substring buffer-file-name 0 (string-match "/src/test/" buffer-file-name))))
+         (module (replace-regexp-in-string "/" ":" (file-relative-name moddir root)))
+         (pkg (save-excursion
+                (goto-char (point-min))
+                (and (re-search-forward "^package +\\([[:alnum:]_.]+\\)" nil t)
+                     (match-string-no-properties 1))))
+         (filter (mapconcat #'identity (delq nil (list pkg class method)) ".")))
+    (setq my-jvm-test--last
+          (list root
+                ;; --rerun: Gradle would skip a test whose inputs are unchanged.
+                ;; idle timeout: give the Gradle daemon's RAM back after 3 minutes.
+                (format "./gradlew -I %s :%s:testDebugUnitTest --tests %s --rerun --console=plain -Dorg.gradle.daemon.idletimeout=180000"
+                        (shell-quote-argument my-jvm-test--init) module (shell-quote-argument filter))))
+    (my-jvm-test-repeat)))
+
+(defun my-jvm-test-repeat ()
+  "Run the last JVM test again."
+  (interactive)
+  (unless my-jvm-test--last (user-error "No JVM test run yet"))
+  (let ((default-directory (car my-jvm-test--last))
+        (compile-command nil)           ; leave M-x compile's command alone
+        (compilation-buffer-name-function (lambda (_) "*jvm-test*")))
+    (compilation-start (cadr my-jvm-test--last) 'my-jvm-test-mode)))
+
+(defun my-jvm-test--frame-file ()
+  "Source file of the stack frame just matched, or its bare name if not in the project."
+  (let* ((dir (replace-regexp-in-string "[.]" "/" (substring (match-string 1) 0 -1)))
+         (name (match-string 2)))
+    (or (save-match-data
+          (seq-some (lambda (lang)
+                      (car (file-expand-wildcards
+                            (format "%s*/src/*/%s/%s/%s" default-directory lang dir name) t)))
+                    '("java" "kotlin")))
+        name)))
+
+(define-compilation-mode my-jvm-test-mode "JVM-Test"
+  "Output of a Gradle test run, with links in stack traces and compiler errors."
+  (setq-local compilation-scroll-output t)
+  (setq-local compilation-error-regexp-alist
+              '(("^e: file://\\([^:\n]+\\):\\([0-9]+\\):\\([0-9]+\\)" 1 2 3)
+                ("^\\(/[^:\n]+[.]java\\):\\([0-9]+\\): error" 1 2)))
+  ;; at com.example.Foo.bar(Foo.java:12), only for the project's own code
+  (when my-jvm-test-packages
+    (push (list (concat "^[ \t]+at \\(?:[^ \n]*//?\\)?\\(" (regexp-opt my-jvm-test-packages)
+                        "[.]\\(?:[[:alnum:]_]+[.]\\)*\\)[^.( \n]+[.][^.( \n]+(\\([^:()\n]+[.]\\(?:java\\|kt\\)\\):\\([0-9]+\\))")
+                #'my-jvm-test--frame-file 3)
+          compilation-error-regexp-alist))
+  (setq-local compilation-mode-font-lock-keywords
+              (append '((" PASSED$\\|^RESULT SUCCESS.*\\|^BUILD SUCCESSFUL.*" . 'success)
+                        (" FAILED$\\|^RESULT FAILURE.*\\|^BUILD FAILED.*" . 'error)
+                        (" SKIPPED$" . 'warning))
+                      compilation-mode-font-lock-keywords)))
+
+(defun my-jvm-test-at-point ()
+  "Run the test at point, or the class when point is in none."
+  (interactive)
+  (unless (my-jvm-test--unit-file-p) (user-error "Not a src/test Java/Kotlin file"))
+  (let* ((tests (or (my-jvm-test--tests) (user-error "No @Test in this file")))
+         (here (or (seq-find (lambda (x) (and (nth 2 x) (<= (car x) (point) (nth 3 x)))) tests)
+                   (car (last (seq-filter (lambda (x) (and (null (nth 2 x)) (<= (car x) (point)))) tests)))
+                   (car tests))))
+    (my-jvm-test--run (nth 1 here) (nth 2 here))))
+
+(defun my-jvm-test-click (event)
+  "Run the test whose run line was clicked."
+  (interactive "e")
+  (let* ((posn (event-start event)) (str (posn-string posn))
+         (x (get-text-property (cdr str) 'my-jvm-test (car str))))
+    (with-selected-window (posn-window posn)
+      (my-jvm-test--run (nth 1 x) (nth 2 x)))))
+(defvar my-jvm-test--map
+  (let ((map (make-sparse-keymap))) (define-key map [mouse-1] #'my-jvm-test-click) map))
+
+(defun my-jvm-test--show ()
+  "Draw the run lines."
+  (when (my-jvm-test--unit-file-p)
+    (remove-overlays (point-min) (point-max) 'my-jvm-test t)
+    (dolist (x (my-jvm-test--tests))
+      (let ((o (make-overlay (car x) (car x))))
+        (overlay-put o 'my-jvm-test t)
+        (overlay-put o 'before-string
+                     (concat (save-excursion (goto-char (car x)) (make-string (current-indentation) ?\s))
+                             (propertize (if (nth 2 x) "▶ Run test" "▶ Run all tests in class")
+                                         'face 'link 'mouse-face 'highlight
+                                         'keymap my-jvm-test--map 'my-jvm-test x)
+                             "\n"))))))
+
+(defun my-jvm-test-setup ()
+  (when (my-jvm-test--unit-file-p)
+    (local-set-key (kbd "C-c t") #'my-jvm-test-at-point)
+    (local-set-key (kbd "C-c T") #'my-jvm-test-repeat)
+    (my-jvm-test--show)
+    (add-hook 'after-save-hook #'my-jvm-test--show nil t)))
+(add-hook 'java-mode-hook #'my-jvm-test-setup)
+(add-hook 'kotlin-mode-hook #'my-jvm-test-setup)
 (custom-set-variables
  ;; custom-set-variables was added by Custom.
  ;; If you edit it by hand, you could mess it up, so be careful.
