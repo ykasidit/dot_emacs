@@ -178,12 +178,36 @@ With a prefix argument, prompt for the directory instead."
 
 (defvar my-find-file-root nil
   "Directory opened from *scratch*; overrides the directory Emacs was started in.")
+(defun my-find-file-candidates ()
+  "Files under `default-directory', then their dirs (trailing /), \"./\" first.
+Includes dotfiles; skips .git and .gitignore'd files.  Dirs are those holding
+at least one listed file, so ignored or empty dirs don't show."
+  (let ((files (process-lines-ignore-status "rg" "--files" "--no-messages"
+                                            "--hidden" "-g" "!.git"))
+        (seen (make-hash-table :test #'equal))
+        dirs)
+    (dolist (f files)
+      (let ((d (file-name-directory f)))
+        (while (and d (not (gethash d seen)))
+          (puthash d t seen)
+          (push d dirs)
+          (setq d (file-name-directory (directory-file-name d))))))
+    (cons "./" (append (sort dirs #'string<) files))))
+(defun my-find-file-dir-transformer (cand)
+  "Show directory candidates in the dired directory face."
+  (if (string-suffix-p "/" cand)
+      (propertize cand 'face 'ivy-subdir)
+    cand))
+(with-eval-after-load 'ivy
+  (ivy-configure 'my-find-file-in-start-dir
+    :display-transformer-fn #'my-find-file-dir-transformer))
 (defun my-find-file-in-start-dir ()
   "Incrementally match files in all subdirs of `my-find-file-root'.
 That defaults to the directory Emacs was started in.  From *scratch*, run plain
 `find-file' instead, and use the directory opened as the root from then on.
-Space-separated words match in any order.  Text matching no file creates a new
-one, relative to that directory.  With a prefix argument, run plain `find-file'."
+Directories are listed too, with a trailing /, and open in dired; \"./\" is the
+root itself.  Space-separated words match in any order.  Text matching no file
+creates a new one, relative to that directory.  With a prefix argument, run plain `find-file'."
   (interactive)
   (cond
    (current-prefix-arg
@@ -200,9 +224,7 @@ one, relative to that directory.  With a prefix argument, run plain `find-file'.
            (default-directory root)
            (ivy-case-fold-search-default 'always))
       (ivy-read (format "Find file in %s: " (abbreviate-file-name root))
-                ;; includes dotfiles; skips .git and .gitignore'd files
-                (process-lines-ignore-status "rg" "--files" "--no-messages"
-                                             "--hidden" "-g" "!.git")
+                (my-find-file-candidates)
                 :re-builder #'ivy--regex-ignore-order
                 :action (lambda (f) (find-file (expand-file-name f root)))
                 :history 'file-name-history
